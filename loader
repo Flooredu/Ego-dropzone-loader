@@ -22,14 +22,12 @@ local AUTH = {
 local AUTH_ERRORS = {
 	invalid_key = "Invalid key.",
 	expired = "This key has expired.",
-	hwid_mismatch = "This key is locked to another HWID.",
 	disabled = "This key is disabled.",
 	revoked = "This key was revoked.",
 	unauthorized = "Session expired. Try again.",
 	script_not_uploaded = "Main script is not uploaded to KV.",
 	server_not_configured = "Worker is missing AUTH_SECRET.",
 	bad_json = "Bad request.",
-	invalid_hwid = "Could not read this device's HWID.",
 	keyauth_unreachable = "KeyAuth is unreachable. Try again in a moment.",
 	keyauth_config = "KeyAuth app is misconfigured (name/owner/version).",
 	keyauth_not_configured = "Worker is missing KeyAuth settings.",
@@ -96,52 +94,6 @@ local function jsonDecode(body)
 	return nil
 end
 
-local function hwidHash(value)
-	local hash = 2166136261
-	for index = 1, #value do
-		hash = bit32.bxor(hash, string.byte(value, index))
-		hash = (hash * 16777619) % 4294967296
-	end
-	return string.format("%08x", hash)
-end
-
-local function normalizeHwid(value)
-	if type(value) ~= "string" or value == "" then
-		return nil
-	end
-	if #value >= 20 then
-		return value
-	end
-	local padded = value .. "-" .. hwidHash(value)
-	while #padded < 20 do
-		padded = padded .. "0"
-	end
-	return padded
-end
-
-local function getHwid()
-	local fn = lookupGlobal("gethwid")
-	if fn then
-		local called, executorHwid = pcall(fn)
-		if called then
-			local normalized = normalizeHwid(executorHwid)
-			if normalized then
-				return normalized
-			end
-		end
-	end
-	local ok, value = pcall(function()
-		return game:GetService("RbxAnalyticsService"):GetClientId()
-	end)
-	if ok then
-		local normalized = normalizeHwid(value)
-		if normalized then
-			return normalized
-		end
-	end
-	return nil
-end
-
 local function saveKey(key)
 	if not AUTH.SaveKey then
 		return
@@ -178,10 +130,6 @@ local function authenticate(key)
 	if AUTH.WorkerUrl == "" then
 		return nil, "Set AUTH.WorkerUrl in the loader."
 	end
-	local hwid = getHwid()
-	if not hwid then
-		return nil, friendlyError("invalid_hwid")
-	end
 	local body, status = httpRequest({
 		Url = AUTH.WorkerUrl .. "/auth",
 		Method = "POST",
@@ -191,7 +139,6 @@ local function authenticate(key)
 		},
 		Body = HttpService:JSONEncode({
 			key = key,
-			hwid = hwid,
 		}),
 	})
 	if not body then
