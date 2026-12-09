@@ -1,0 +1,888 @@
+print("[EGO] Ego dropzone loader executed successfully.")
+
+local Players = game:GetService("Players")
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+local HttpService = game:GetService("HttpService")
+
+local env = _G
+if typeof(getgenv) == "function" then
+	local ok, executorEnv = pcall(getgenv)
+	if ok and type(executorEnv) == "table" then
+		env = executorEnv
+	end
+end
+
+local AUTH = {
+	WorkerUrl = "https://ego-auth.calebah03.workers.dev",
+	SaveKey = true,
+	KeyFile = "EgoLoader.key",
+}
+
+local AUTH_ERRORS = {
+	invalid_key = "Invalid key.",
+	expired = "This key has expired.",
+	hwid_mismatch = "This key is locked to another HWID.",
+	disabled = "This key is disabled.",
+	revoked = "This key was revoked.",
+	unauthorized = "Session expired. Try again.",
+	script_not_uploaded = "Main script is not uploaded to KV.",
+	server_not_configured = "Worker is missing AUTH_SECRET.",
+	bad_json = "Bad request.",
+	invalid_hwid = "Could not read this device's HWID.",
+	keyauth_unreachable = "KeyAuth is unreachable. Try again in a moment.",
+	keyauth_config = "KeyAuth app is misconfigured (name/owner/version).",
+	keyauth_not_configured = "Worker is missing KeyAuth settings.",
+}
+
+local function lookupGlobal(name)
+	local value = rawget(_G, name)
+	if type(value) ~= "function" and type(env) == "table" then
+		value = rawget(env, name)
+	end
+	if type(value) == "function" then
+		return value
+	end
+	return nil
+end
+
+local function getRequestFunction()
+	local requestFn = lookupGlobal("request")
+		or lookupGlobal("http_request")
+		or lookupGlobal("httprequest")
+	if requestFn then
+		return requestFn
+	end
+	for _, libraryName in ipairs({ "syn", "fluxus", "krnl", "http" }) do
+		local library = rawget(_G, libraryName)
+		if type(library) ~= "table" and type(env) == "table" then
+			library = rawget(env, libraryName)
+		end
+		if type(library) == "table" and type(library.request) == "function" then
+			return library.request
+		end
+	end
+	return nil
+end
+
+local function httpRequest(options)
+	local requestFn = getRequestFunction()
+	if not requestFn then
+		return nil, nil, "No HTTP request function available in this executor."
+	end
+	local ok, response = pcall(requestFn, options)
+	if not ok then
+		return nil, nil, tostring(response)
+	end
+	local body = response
+	local status = nil
+	if type(response) == "table" then
+		body = response.Body or response.body or response.Content or response.content
+		status = response.StatusCode or response.status
+	end
+	if type(body) ~= "string" then
+		return nil, status, "Empty response from Worker."
+	end
+	return body, status
+end
+
+local function jsonDecode(body)
+	local ok, decoded = pcall(function()
+		return HttpService:JSONDecode(body)
+	end)
+	if ok and type(decoded) == "table" then
+		return decoded
+	end
+	return nil
+end
+
+local function hwidHash(value)
+	local hash = 2166136261
+	for index = 1, #value do
+		hash = bit32.bxor(hash, string.byte(value, index))
+		hash = (hash * 16777619) % 4294967296
+	end
+	return string.format("%08x", hash)
+end
+
+local function normalizeHwid(value)
+	if type(value) ~= "string" or value == "" then
+		return nil
+	end
+	if #value >= 20 then
+		return value
+	end
+	local padded = value .. "-" .. hwidHash(value)
+	while #padded < 20 do
+		padded = padded .. "0"
+	end
+	return padded
+end
+
+local function getHwid()
+	local fn = lookupGlobal("gethwid")
+	if fn then
+		local called, executorHwid = pcall(fn)
+		if called then
+			local normalized = normalizeHwid(executorHwid)
+			if normalized then
+				return normalized
+			end
+		end
+	end
+	local ok, value = pcall(function()
+		return game:GetService("RbxAnalyticsService"):GetClientId()
+	end)
+	if ok then
+		local normalized = normalizeHwid(value)
+		if normalized then
+			return normalized
+		end
+	end
+	return nil
+end
+
+local function saveKey(key)
+	if not AUTH.SaveKey then
+		return
+	end
+	local write = lookupGlobal("writefile")
+	if write then
+		pcall(write, AUTH.KeyFile, key)
+	end
+end
+
+local function loadKey()
+	if not AUTH.SaveKey then
+		return nil
+	end
+	local read = lookupGlobal("readfile")
+	if not read then
+		return nil
+	end
+	local ok, value = pcall(read, AUTH.KeyFile)
+	if ok and type(value) == "string" and value ~= "" then
+		return value
+	end
+	return nil
+end
+
+local function friendlyError(code)
+	if type(code) ~= "string" then
+		return "Authentication failed."
+	end
+	return AUTH_ERRORS[code] or code
+end
+
+local function authenticate(key)
+	if AUTH.WorkerUrl == "" then
+		return nil, "Set AUTH.WorkerUrl in the loader."
+	end
+	local hwid = getHwid()
+	if not hwid then
+		return nil, friendlyError("invalid_hwid")
+	end
+	local body, status = httpRequest({
+		Url = AUTH.WorkerUrl .. "/auth",
+		Method = "POST",
+		Headers = {
+			["Content-Type"] = "application/json",
+			Accept = "application/json",
+		},
+		Body = HttpService:JSONEncode({
+			key = key,
+			hwid = hwid,
+		}),
+	})
+	if not body then
+		return nil, status or "Could not reach the Worker."
+	end
+	local data = jsonDecode(body)
+	if not data then
+		return nil, "Invalid Worker response."
+	end
+	if not data.ok then
+		local message = data.message
+		if type(message) ~= "string" or message == "" then
+			message = friendlyError(data.error)
+		end
+		return nil, message
+	end
+	if type(data.token) ~= "string" or data.token == "" then
+		return nil, "Worker did not return a token."
+	end
+	return data
+end
+
+local function downloadScript(token)
+	local body, status = httpRequest({
+		Url = AUTH.WorkerUrl .. "/script",
+		Method = "GET",
+		Headers = {
+			Authorization = "Bearer " .. token,
+			Accept = "text/plain",
+		},
+	})
+	if not body then
+		return nil, status or "Could not download the script."
+	end
+	if status and status ~= 200 then
+		local data = jsonDecode(body)
+		if data and type(data.message) == "string" and data.message ~= "" then
+			return nil, data.message
+		end
+		return nil, friendlyError(data and data.error or ("HTTP " .. tostring(status)))
+	end
+	if body:sub(1, 1) == "{" then
+		local data = jsonDecode(body)
+		if data and data.ok == false then
+			return nil, friendlyError(data.error)
+		end
+	end
+	return body
+end
+
+local T = {
+	accent = Color3.fromRGB(64, 184, 255),
+	accent2 = Color3.fromRGB(107, 122, 255),
+	base = Color3.fromRGB(5, 7, 14),
+	panel = Color3.fromRGB(14, 19, 32),
+	panelHi = Color3.fromRGB(22, 28, 45),
+	field = Color3.fromRGB(27, 34, 51),
+	line = Color3.fromRGB(51, 74, 107),
+	text = Color3.fromRGB(222, 237, 255),
+	sub = Color3.fromRGB(122, 153, 189),
+	faint = Color3.fromRGB(77, 102, 138),
+	bad = Color3.fromRGB(230, 89, 128),
+	good = Color3.fromRGB(64, 191, 217),
+}
+
+local FONT = Enum.Font.Gotham
+local FONT_BOLD = Enum.Font.GothamBold
+
+local function new(class, props, parent)
+	local object = Instance.new(class)
+	for key, value in pairs(props) do
+		object[key] = value
+	end
+	if parent then
+		object.Parent = parent
+	end
+	return object
+end
+
+local function corner(object, radius)
+	local objectCorner = Instance.new("UICorner")
+	objectCorner.CornerRadius = UDim.new(0, radius)
+	objectCorner.Parent = object
+	return objectCorner
+end
+
+local function stroke(object, color, thickness, transparency)
+	local objectStroke = Instance.new("UIStroke")
+	objectStroke.Color = color
+	objectStroke.Thickness = thickness or 1
+	objectStroke.Transparency = transparency or 0
+	objectStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	objectStroke.Parent = object
+	return objectStroke
+end
+
+local function mix(a, b, amount)
+	return Color3.new(
+		a.R + (b.R - a.R) * amount,
+		a.G + (b.G - a.G) * amount,
+		a.B + (b.B - a.B) * amount
+	)
+end
+
+local function makeWindow()
+	local existing = PlayerGui:FindFirstChild("EgoLoader")
+	if existing then
+		existing:Destroy()
+	end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "EgoLoader"
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.DisplayOrder = 999999
+	gui.Parent = PlayerGui
+
+	local WINDOW_W = 384
+	local WINDOW_H = 222
+	local TOPBAR_H = 44
+	local PAD = 16
+
+	local window = new("Frame", {
+		Name = "Window",
+		Size = UDim2.fromOffset(WINDOW_W, WINDOW_H),
+		Position = UDim2.fromScale(0.5, 0.5),
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+	}, gui)
+
+	for index = 4, 1, -1 do
+		local shadow = new("Frame", {
+			Size = UDim2.new(1, index * 5, 1, index * 3),
+			Position = UDim2.fromOffset(-index * 2.5, -index * 1.5),
+			BackgroundColor3 = Color3.new(0, 0, 0),
+			BackgroundTransparency = 0.91,
+			BorderSizePixel = 0,
+			ZIndex = 0,
+		}, window)
+		corner(shadow, 4 + index * 2)
+	end
+
+	local main = new("Frame", {
+		Name = "Main",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = T.base,
+		BackgroundTransparency = 0.06,
+		BorderSizePixel = 0,
+		ClipsDescendants = true,
+		Active = true,
+		ZIndex = 1,
+	}, window)
+	corner(main, 4)
+	stroke(main, T.line, 1, 0.05)
+
+	local inner = new("Frame", {
+		Size = UDim2.new(1, -6, 1, -6),
+		Position = UDim2.fromOffset(3, 3),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ZIndex = 2,
+	}, main)
+	corner(inner, 4)
+	stroke(inner, T.line, 1, 0.78)
+
+	new("Frame", {
+		Size = UDim2.new(1, -8, 0, 2),
+		Position = UDim2.fromOffset(4, 0),
+		BackgroundColor3 = mix(T.accent, T.accent2, 0.5),
+		BackgroundTransparency = 0.08,
+		BorderSizePixel = 0,
+		ZIndex = 6,
+	}, main)
+
+	local topbar = new("Frame", {
+		Name = "Topbar",
+		Size = UDim2.new(1, 0, 0, TOPBAR_H),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BorderSizePixel = 0,
+		Active = true,
+		ZIndex = 3,
+	}, main)
+	local topbarGradient = Instance.new("UIGradient")
+	topbarGradient.Color = ColorSequence.new(T.panelHi, T.panel)
+	topbarGradient.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.66),
+		NumberSequenceKeypoint.new(1, 0.88),
+	})
+	topbarGradient.Rotation = 90
+	topbarGradient.Parent = topbar
+
+	new("Frame", {
+		Size = UDim2.new(1, 0, 0, 1),
+		Position = UDim2.new(0, 0, 0, TOPBAR_H - 1),
+		BackgroundColor3 = T.line,
+		BackgroundTransparency = 0.4,
+		BorderSizePixel = 0,
+		ZIndex = 4,
+	}, main)
+
+	new("TextLabel", {
+		Size = UDim2.fromOffset(38, TOPBAR_H),
+		Position = UDim2.fromOffset(PAD, 0),
+		BackgroundTransparency = 1,
+		Text = "Ego",
+		TextColor3 = T.text,
+		Font = FONT,
+		TextSize = 17,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		ZIndex = 4,
+	}, topbar)
+
+	local diamond = new("Frame", {
+		Size = UDim2.fromOffset(8, 8),
+		Position = UDim2.fromOffset(PAD + 40, TOPBAR_H / 2 - 4),
+		BackgroundColor3 = T.accent,
+		BorderSizePixel = 0,
+		Rotation = 45,
+		ZIndex = 4,
+	}, topbar)
+	corner(diamond, 1)
+
+	new("TextLabel", {
+		Size = UDim2.fromOffset(120, TOPBAR_H),
+		Position = UDim2.fromOffset(PAD + 53, 0),
+		BackgroundTransparency = 1,
+		Text = "dropdown",
+		TextColor3 = T.sub,
+		Font = FONT,
+		TextSize = 13,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		ZIndex = 4,
+	}, topbar)
+
+	new("TextLabel", {
+		Size = UDim2.fromOffset(60, TOPBAR_H),
+		Position = UDim2.new(1, -PAD - 26 - 8 - 60, 0, 0),
+		BackgroundTransparency = 1,
+		Text = "loader",
+		TextColor3 = T.faint,
+		Font = FONT,
+		TextSize = 11,
+		TextXAlignment = Enum.TextXAlignment.Right,
+		ZIndex = 4,
+	}, topbar)
+
+	local closed = false
+
+	local close = new("TextButton", {
+		Size = UDim2.fromOffset(26, 26),
+		Position = UDim2.new(1, -PAD - 26, 0, (TOPBAR_H - 26) / 2),
+		BackgroundTransparency = 1,
+		Text = "X",
+		TextColor3 = T.sub,
+		Font = FONT_BOLD,
+		TextSize = 14,
+		AutoButtonColor = false,
+		ZIndex = 5,
+	}, topbar)
+	close.MouseEnter:Connect(function()
+		close.TextColor3 = T.bad
+	end)
+	close.MouseLeave:Connect(function()
+		close.TextColor3 = T.sub
+	end)
+	close.MouseButton1Click:Connect(function()
+		closed = true
+		gui:Destroy()
+	end)
+
+	local dragging = false
+	local dragStart = nil
+	local dragOrigin = nil
+	topbar.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch
+		then
+			dragging = true
+			dragStart = input.Position
+			dragOrigin = window.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+				end
+			end)
+		end
+	end)
+	topbar.InputChanged:Connect(function(input)
+		if not dragging then
+			return
+		end
+		if input.UserInputType ~= Enum.UserInputType.MouseMovement
+			and input.UserInputType ~= Enum.UserInputType.Touch
+		then
+			return
+		end
+		local delta = input.Position - dragStart
+		window.Position = UDim2.new(
+			dragOrigin.X.Scale,
+			dragOrigin.X.Offset + delta.X,
+			dragOrigin.Y.Scale,
+			dragOrigin.Y.Offset + delta.Y
+		)
+	end)
+
+	local entryView = new("Frame", {
+		Name = "EntryView",
+		Size = UDim2.new(1, 0, 1, -TOPBAR_H),
+		Position = UDim2.fromOffset(0, TOPBAR_H),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ZIndex = 4,
+	}, main)
+
+	local infoView = new("Frame", {
+		Name = "InfoView",
+		Size = UDim2.new(1, 0, 1, -TOPBAR_H),
+		Position = UDim2.fromOffset(0, TOPBAR_H),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Visible = false,
+		ZIndex = 4,
+	}, main)
+
+	new("TextLabel", {
+		Size = UDim2.new(1, -PAD * 2, 0, 14),
+		Position = UDim2.fromOffset(PAD, 12),
+		BackgroundTransparency = 1,
+		Text = "LICENSE KEY",
+		TextColor3 = T.sub,
+		Font = FONT_BOLD,
+		TextSize = 11,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		ZIndex = 4,
+	}, entryView)
+
+	local box = new("TextBox", {
+		Size = UDim2.new(1, -PAD * 2, 0, 36),
+		Position = UDim2.fromOffset(PAD, 32),
+		BackgroundColor3 = T.field,
+		BorderSizePixel = 0,
+		Text = loadKey() or "",
+		PlaceholderText = "Enter your license key",
+		PlaceholderColor3 = T.sub,
+		TextColor3 = T.text,
+		Font = FONT,
+		TextSize = 13,
+		ClearTextOnFocus = false,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		ZIndex = 4,
+	}, entryView)
+	corner(box, 3)
+	local boxStroke = stroke(box, T.line, 1, 0.45)
+	box.Focused:Connect(function()
+		boxStroke.Color = T.accent
+		boxStroke.Transparency = 0.15
+	end)
+	box.FocusLost:Connect(function()
+		boxStroke.Color = T.line
+		boxStroke.Transparency = 0.45
+	end)
+
+	local status = new("TextLabel", {
+		Size = UDim2.new(1, -PAD * 2, 0, 38),
+		Position = UDim2.fromOffset(PAD, 74),
+		BackgroundTransparency = 1,
+		Text = if box.Text ~= "" then "Saved key loaded. Press AUTHENTICATE." else "Enter a key to continue.",
+		TextColor3 = T.sub,
+		Font = FONT,
+		TextSize = 12,
+		TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Top,
+		ZIndex = 4,
+	}, entryView)
+
+	local button = new("TextButton", {
+		Size = UDim2.new(1, -PAD * 2, 0, 38),
+		Position = UDim2.fromOffset(PAD, 120),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BorderSizePixel = 0,
+		Text = "AUTHENTICATE",
+		TextColor3 = T.base,
+		Font = FONT_BOLD,
+		TextSize = 13,
+		AutoButtonColor = false,
+		ZIndex = 4,
+	}, entryView)
+	corner(button, 3)
+	local buttonGradient = Instance.new("UIGradient")
+	buttonGradient.Color = ColorSequence.new(T.accent, T.accent2)
+	buttonGradient.Rotation = 90
+	buttonGradient.Parent = button
+	local buttonStroke = stroke(button, mix(T.accent, T.accent2, 0.5), 1, 0.35)
+
+	new("TextLabel", {
+		Size = UDim2.new(1, -PAD * 2, 0, 14),
+		Position = UDim2.fromOffset(PAD, 12),
+		BackgroundTransparency = 1,
+		Text = "LICENSE ACTIVE",
+		TextColor3 = T.sub,
+		Font = FONT_BOLD,
+		TextSize = 11,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		ZIndex = 4,
+	}, infoView)
+
+	local appLabel = new("TextLabel", {
+		Size = UDim2.new(1, -PAD * 2, 0, 20),
+		Position = UDim2.fromOffset(PAD, 30),
+		BackgroundTransparency = 1,
+		Text = "",
+		TextColor3 = T.text,
+		Font = FONT,
+		TextSize = 13,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		ZIndex = 4,
+	}, infoView)
+
+	local timeLabel = new("TextLabel", {
+		Size = UDim2.new(1, -PAD * 2, 0, 34),
+		Position = UDim2.fromOffset(PAD, 54),
+		BackgroundTransparency = 1,
+		Text = "",
+		TextColor3 = T.accent,
+		Font = FONT_BOLD,
+		TextSize = 24,
+		TextXAlignment = Enum.TextXAlignment.Center,
+		ZIndex = 4,
+	}, infoView)
+
+	new("TextLabel", {
+		Size = UDim2.new(1, -PAD * 2, 0, 12),
+		Position = UDim2.fromOffset(PAD, 88),
+		BackgroundTransparency = 1,
+		Text = "TIME REMAINING",
+		TextColor3 = T.faint,
+		Font = FONT,
+		TextSize = 10,
+		TextXAlignment = Enum.TextXAlignment.Center,
+		ZIndex = 4,
+	}, infoView)
+
+	local infoStatus = new("TextLabel", {
+		Size = UDim2.new(1, -PAD * 2, 0, 18),
+		Position = UDim2.fromOffset(PAD, 104),
+		BackgroundTransparency = 1,
+		Text = "",
+		TextColor3 = T.bad,
+		Font = FONT,
+		TextSize = 11,
+		TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Center,
+		ZIndex = 4,
+	}, infoView)
+
+	local launchButton = new("TextButton", {
+		Size = UDim2.new(1, -PAD * 2, 0, 38),
+		Position = UDim2.fromOffset(PAD, 126),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BorderSizePixel = 0,
+		Text = "LAUNCH",
+		TextColor3 = T.base,
+		Font = FONT_BOLD,
+		TextSize = 13,
+		AutoButtonColor = false,
+		ZIndex = 4,
+	}, infoView)
+	corner(launchButton, 3)
+	local launchGradient = Instance.new("UIGradient")
+	launchGradient.Color = ColorSequence.new(T.accent, T.accent2)
+	launchGradient.Rotation = 90
+	launchGradient.Parent = launchButton
+	local launchStroke = stroke(launchButton, mix(T.accent, T.accent2, 0.5), 1, 0.35)
+
+	local backButton = new("TextButton", {
+		Size = UDim2.new(1, -PAD * 2, 0, 18),
+		Position = UDim2.fromOffset(PAD, 170),
+		BackgroundTransparency = 1,
+		Text = "Use a different key",
+		TextColor3 = T.sub,
+		Font = FONT,
+		TextSize = 11,
+		AutoButtonColor = false,
+		ZIndex = 4,
+	}, infoView)
+
+	local INFO_H = 246
+	local busy = false
+	local infoBusy = false
+	local currentKey = nil
+	local countdownToken = 0
+
+	local function setStatus(text, color)
+		status.Text = text
+		status.TextColor3 = color or T.sub
+	end
+
+	local function stopCountdown()
+		countdownToken = countdownToken + 1
+	end
+
+	local function startCountdown(expiresAt)
+		stopCountdown()
+		local myToken = countdownToken
+		expiresAt = tonumber(expiresAt)
+		if not expiresAt then
+			timeLabel.Text = "ACTIVE"
+			timeLabel.TextColor3 = T.accent
+			return
+		end
+		task.spawn(function()
+			while myToken == countdownToken and timeLabel.Parent do
+				local remaining = expiresAt / 1000 - workspace:GetServerTimeNow()
+				if remaining <= 0 then
+					timeLabel.Text = "EXPIRED"
+					timeLabel.TextColor3 = T.bad
+					return
+				end
+				local seconds = math.max(0, math.floor(remaining))
+				local days = math.floor(seconds / 86400)
+				local hours = math.floor((seconds % 86400) / 3600)
+				local minutes = math.floor((seconds % 3600) / 60)
+				if days > 0 then
+					timeLabel.Text = string.format("%dd %dh %dm %ds", days, hours, minutes, seconds % 60)
+				elseif hours > 0 then
+					timeLabel.Text = string.format("%dh %dm %ds", hours, minutes, seconds % 60)
+				else
+					timeLabel.Text = string.format("%dm %ds", minutes, seconds % 60)
+				end
+				timeLabel.TextColor3 = T.accent
+				task.wait(1)
+			end
+		end)
+	end
+
+	local function runMain(token, onError)
+		if closed then
+			return
+		end
+		local source, err = downloadScript(token)
+		if not source then
+			if onError then
+				onError(tostring(err))
+			end
+			return
+		end
+		local loadstringFn = lookupGlobal("loadstring") or lookupGlobal("load")
+		if not loadstringFn then
+			if onError then
+				onError("Executor does not support loadstring.")
+			end
+			return
+		end
+		local fn, compileErr = loadstringFn(source, "EgoDropdown")
+		if not fn then
+			if onError then
+				onError("Compile error: " .. tostring(compileErr))
+			end
+			return
+		end
+		infoStatus.Text = "Loaded. Starting..."
+		infoStatus.TextColor3 = T.good
+		task.wait(0.2)
+		gui:Destroy()
+		pcall(fn)
+	end
+
+	local function showInfo(key, auth)
+		currentKey = key
+		appLabel.Text = tostring(auth.app or auth.subscription or "License")
+		infoStatus.Text = ""
+		launchButton.Text = "LAUNCH"
+		launchButton.Active = true
+		infoBusy = false
+		entryView.Visible = false
+		infoView.Visible = true
+		window.Size = UDim2.fromOffset(WINDOW_W, INFO_H)
+		startCountdown(auth.expiresAt)
+	end
+
+	local function attempt()
+		if busy or closed then
+			return
+		end
+		local key = box.Text:gsub("^%s+", ""):gsub("%s+$", "")
+		if key == "" then
+			setStatus("Enter a key first.", T.bad)
+			return
+		end
+		busy = true
+		button.Text = "CHECKING..."
+		setStatus("Contacting auth server...", T.sub)
+		task.spawn(function()
+			local auth, err = authenticate(key)
+			if closed then
+				return
+			end
+			busy = false
+			button.Text = "AUTHENTICATE"
+			if not auth then
+				setStatus(tostring(err), T.bad)
+				return
+			end
+			saveKey(key)
+			showInfo(key, auth)
+		end)
+	end
+
+	local function launch()
+		if infoBusy or closed or not currentKey then
+			return
+		end
+		infoBusy = true
+		launchButton.Text = "LAUNCHING..."
+		infoStatus.Text = "Verifying key..."
+		infoStatus.TextColor3 = T.sub
+		task.spawn(function()
+			local auth, err = authenticate(currentKey)
+			if closed then
+				return
+			end
+			if not auth then
+				infoBusy = false
+				launchButton.Text = "LAUNCH"
+				infoStatus.Text = tostring(err)
+				infoStatus.TextColor3 = T.bad
+				return
+			end
+			appLabel.Text = tostring(auth.app or auth.subscription or "License")
+			startCountdown(auth.expiresAt)
+			infoStatus.Text = "Downloading..."
+			infoStatus.TextColor3 = T.good
+			runMain(auth.token, function(message)
+				infoBusy = false
+				launchButton.Text = "LAUNCH"
+				infoStatus.Text = tostring(message)
+				infoStatus.TextColor3 = T.bad
+			end)
+		end)
+	end
+
+	button.MouseEnter:Connect(function()
+		if busy then
+			return
+		end
+		buttonGradient.Color = ColorSequence.new(T.accent2, T.accent)
+		buttonStroke.Transparency = 0.1
+	end)
+	button.MouseLeave:Connect(function()
+		buttonGradient.Color = ColorSequence.new(T.accent, T.accent2)
+		buttonStroke.Transparency = 0.35
+	end)
+	launchButton.MouseEnter:Connect(function()
+		if infoBusy then
+			return
+		end
+		launchGradient.Color = ColorSequence.new(T.accent2, T.accent)
+		launchStroke.Transparency = 0.1
+	end)
+	launchButton.MouseLeave:Connect(function()
+		launchGradient.Color = ColorSequence.new(T.accent, T.accent2)
+		launchStroke.Transparency = 0.35
+	end)
+	backButton.MouseEnter:Connect(function()
+		backButton.TextColor3 = T.text
+	end)
+	backButton.MouseLeave:Connect(function()
+		backButton.TextColor3 = T.sub
+	end)
+
+	button.MouseButton1Click:Connect(attempt)
+	box.FocusLost:Connect(function(enter)
+		if enter then
+			attempt()
+		end
+	end)
+	launchButton.MouseButton1Click:Connect(launch)
+	backButton.MouseButton1Click:Connect(function()
+		if infoBusy then
+			return
+		end
+		stopCountdown()
+		infoView.Visible = false
+		entryView.Visible = true
+		window.Size = UDim2.fromOffset(WINDOW_W, WINDOW_H)
+		setStatus("Enter a key to continue.", T.sub)
+	end)
+
+	return gui
+end
+
+makeWindow()
